@@ -2,15 +2,30 @@
   "name": "patchwork",
   "version": "0.1.0",
   "description": "Autonomous open-source contribution agent built on the Cursor SDK. Human-reviewed PRs only.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DavidSolanas/patchwork.git"
+  },
+  "bugs": {
+    "url": "https://github.com/DavidSolanas/patchwork/issues"
+  },
+  "homepage": "https://github.com/DavidSolanas/patchwork#readme",
   "type": "module",
   "bin": {
     "patchwork": "./dist/main.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "build": "tsc",
+    "prepublishOnly": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -18,7 +33,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.93.0",
-    "@cursor/sdk": "latest",
+    "@cursor/sdk": "1.0.17",
     "@octokit/plugin-retry": "^7.0.0",
     "@octokit/plugin-throttling": "^9.0.0",
     "@octokit/rest": "^21.0.0",

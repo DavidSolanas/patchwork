@@ -1,5 +1,7 @@
 # patchwork
 
+[![version](https://img.shields.io/github/v/release/DavidSolanas/patchwork?label=version)](https://github.com/DavidSolanas/patchwork/releases)
+
 > An autonomous open-source contribution agent. You stay the author. The AI is the tool.
 
 Patchwork scans GitHub repositories for open issues, triages them with a cheap LLM, and dispatches Cursor SDK cloud agents to attempt fixes. Every fix lands in your terminal for review. Only after **you** approve does a PR appear on GitHub — submitted from your account, with a clear AI-disclosure block in the body.
