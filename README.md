@@ -22,7 +22,7 @@ Patchwork inverts the trade-off. The expensive, slow steps — fetching issues, 
 |---|---|
 | **Human review is non-negotiable** | No PR is created without explicit approval of the diff. There is no "auto" mode, even in CI. Non-interactive environments either run in dry-run or refuse to run. |
 | **AI involvement is disclosed** | Every PR body contains a standardised disclosure block. There is no flag to suppress it. |
-| **Cost is observable and capped** | Token usage and USD cost are reported per issue and aggregated per run. A configurable limit aborts the run gracefully. |
+| **Cost is reported and capped** | USD cost is shown per issue when Cursor SDK telemetry is available; otherwise labeled `cost unknown`. A configurable limit aborts the run gracefully (see [Cost controls](#cost-controls)). |
 | **Failure mode is SKIP** | When the agent isn't confident, the issue is skipped with a logged reason — never silently retried, never papered over with a low-quality PR. |
 | **Models are configurable, not hardcoded** | Pick `composer-2` for batch economics, frontier models for hard issues, all per-target. |
 
@@ -53,7 +53,7 @@ Patchwork inverts the trade-off. The expensive, slow steps — fetching issues, 
 2. **Triage.** Claude Haiku scores each surviving issue 0–10 against a four-axis rubric (clarity, scope, context, viability). Only issues at or above the threshold proceed.
 3. **Dedupe.** Patchwork checks for existing open PRs that reference the issue. If one exists, the issue is skipped.
 4. **Bind.** If you don't own the upstream repo, patchwork ensures a fork exists in your account and binds the Cursor agent to the fork. Cursor's cloud agent is permanently linked to its target repo, so this happens fresh per issue.
-5. **Run.** A Cursor cloud agent attempts the fix on a new branch. Token usage is streamed live via `onStep`/`onDelta` events.
+5. **Run.** A Cursor cloud agent attempts the fix on a new branch. Progress and cost are updated from Cursor SDK event streams when token usage is available (otherwise per-issue cost shows as `cost unknown`).
 6. **Review.** Patchwork fetches the unified diff, renders it in your terminal with file/line counts and a cost summary, and prompts: approve / reject / skip for later / open in browser / **test locally**. **`[T]est locally`** prints `git fetch` + `git checkout` commands so you can run the agent branch on your machine; it does not auto-approve. **PRs are only created on approve.**
 7. **Submit.** Octokit opens the PR from your fork (or directly, if you own upstream) with the standardised disclosure block. The branch already lives in the right place — there is no separate push step.
 
@@ -164,7 +164,7 @@ export CURSOR_API_KEY=...
 # Triage only — score issues, write a report, no agents and no cost beyond Haiku
 patchwork triage
 
-# Estimate cost for the current config without running anything
+# Worst-case cost projection from config (not observed spend)
 patchwork cost
 
 # Full run — triage, dispatch agents, prompt for review on each fix
@@ -225,9 +225,9 @@ Patchwork is a **batch** workflow — every issue is a fresh isolated run, laten
 | `claude-sonnet-4-6` | $3.00 | $15.00 | $0.30 | Issues triage flags as `escalate` — moderate complexity. |
 | `claude-opus-4-7` | $5.00 | $25.00 | $0.50 | High-stakes contributions where you want the strongest reasoning. |
 
-Cost is tracked exactly via Cursor's `onStep` / `onDelta` event streams — there is no estimation layer.
-
 If you write `model: composer-2` (without a variant) in YAML, patchwork warns and resolves it to `composer-2`.
+
+> **Known limitation — agent cost telemetry.** The Cursor SDK v1.x stream does not yet expose token usage on every message, so agent-run USD may display as **`cost unknown`** in the terminal and `SUMMARY.md` even though the run consumed quota. `cost_limit_usd` only enforces against **accumulated `totalCostUsd`**; while agent telemetry is zero, the limit effectively applies to **Haiku triage spend only**. Use `patchwork cost` for a conservative pre-run estimate — it is `max_issues × average tokens` from your YAML, not a receipt.
 
 ---
 
@@ -260,7 +260,7 @@ This contribution was developed with AI assistance using the Cursor SDK
 before submission (changes were not run locally).
 
 If you used `[T]est locally` during review, the disclosure instead states that
-changes were reviewed, tested locally, and approved before submission.
+changes were reviewed, tested locally, and approved by the author before submission.
 
 ---
 *Submitted via patchwork.*
@@ -461,10 +461,11 @@ console.log(renderPRBody({ ...base, testedLocally: true }).includes('tested loca
 
 ## Cost controls
 
-- `cost_limit_usd` is a **hard cap.** The current agent run finishes (Cursor agents are durable; killing them mid-run is wasteful), then the run aborts. The `SUMMARY.md` reports `costLimitHit: true`.
-- Haiku triage is included in the budget.
-- Use `patchwork cost` before a run to see worst-case projection.
-- Cache-read tokens are billed at their lower rate when the model exposes it (Cursor models do).
+- `cost_limit_usd` is a **hard cap** checked **between issues**, never mid-run (Cursor agents are durable; killing them mid-run is wasteful). When the accumulated total exceeds the limit, the current agent run finishes, then the run aborts. `SUMMARY.md` reports `costLimitHit: true`.
+- Haiku triage is included in the budget and is priced from real token usage.
+- **Agent runs** may show **`cost unknown`** until the Cursor SDK reports token usage on stream messages. In that case `cost_limit_usd` only counts triage toward the cap; patchwork warns at run start when agent telemetry is unavailable.
+- `patchwork cost` prints a **worst-case projection** from `targets.yaml` (`Σ max_issues × conservative token averages`), not observed spend from past runs.
+- When telemetry is present, cache-read tokens are billed at their lower rate per `MODEL_PRICES` in `src/reporter/costs.ts`.
 
 ---
 
@@ -485,8 +486,8 @@ Cost reporting will show $0 for runs on that model. Add the rate to `src/reporte
 **Agent produced no diff**
 Treated as `SKIP`. Logged in `SUMMARY.md`, no review prompt, no PR.
 
-**Network dropped mid-run**
-Cursor cloud agents are durable. Patchwork checkpoints the run id and event cursor; restart the command and it resumes the in-flight run from the last event.
+**Network dropped mid-run or CLI exited**
+Cursor cloud agents are durable. During a single `patchwork run`, a dropped event stream is retried in-process via `resumeEvents` using the last event cursor. If the CLI exits or crashes, re-run `patchwork run` with the same config: patchwork reads `.patchwork/state.json` and **reattaches** to any in-flight run for the same issue (log line: `Resuming in-flight agent for owner/repo#N … — no new dispatch`) instead of starting a second agent. Stale checkpoints (older than 24 hours, bound-repo mismatch, or missing `agentId`) are cleared with a warning and a fresh run is started.
 
 ---
 
