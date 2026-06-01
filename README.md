@@ -285,13 +285,16 @@ Common flags:
 - `--dry-run` — score only, never call Cursor or create PRs
 - `--repo <owner/name>` — limit the run to one target
 
-During review, the prompt is:
+During review, patchwork prints a one-line intro and this prompt:
 
 ```text
-[A]pprove / [R]eject / [S]kip for later / [O]pen in browser / [T]est locally >
+[A]pprove / [R]eject / [S]kip for later / [O]pen in browser / [T]est locally / [?] help >
 ```
 
-Press **`T`** to print checkout commands for the agent branch (from `boundRepo` + branch name), press **Enter** when done testing, then choose **A** / **R** / **S** / **O** as usual. The PR disclosure records whether you used **`[T]`** before approving.
+- **`?`** — lists every action, disclosure behaviour, and `patchwork review` for deferred items (shown in the terminal, not only in this README).
+- **`T`** — step-by-step: git fetch/checkout, run your tests (agent testing notes when present), Enter to return (no PR), then **`A`** when ready. The PR disclosure records whether you used **`[T]`** before approving.
+
+The section [Testing the review flow](#testing-the-review-flow) below is the full manual QA checklist for releases; day-to-day use relies on **`[?]`** and **`[T]`** at the prompt.
 
 ---
 
@@ -384,9 +387,10 @@ When the diff review screen appears, walk through these cases:
 
 | # | Steps | Expected result |
 |---|--------|-----------------|
-| **TC-1** | Read the prompt line | Ends with `/ [T]est locally >` |
-| **TC-2** | Press `z` (invalid) | Yellow “Invalid choice… **O, or T**”; prompt returns |
-| **TC-3** | Press `T` | Prints `git fetch https://github.com/<owner>/<repo> <branch>`, `git checkout FETCH_HEAD`, and `git checkout -` hint |
+| **TC-1** | Read intro + prompt | Intro mentions `[T]` and `[?]`; prompt ends with `/ [?] help >` |
+| **TC-1b** | Press `?` | “Review actions” help; mentions disclosure and `patchwork review` |
+| **TC-2** | Press `z` (invalid) | Yellow “Invalid choice… **T, or ?**”; prompt returns |
+| **TC-3** | Press `T` | Numbered steps: git fetch/checkout, “Run your tests”, Enter does not approve |
 | **TC-4** | After **TC-3**, press **Enter** only | Same A/R/S/O/T prompt again; **no PR created** |
 | **TC-5** | `T` → Enter → `A` | PR created; body includes *“reviewed, **tested locally**, and approved…”* |
 | **TC-6** | On a **fresh** review, press `A` without `T` | PR created; body includes *“reviewed and approved… **(changes were not run locally)**”* |
@@ -423,7 +427,7 @@ This confirms the fetch URL and branch name from the agent run are valid; patchw
 
 ```bash
 gh pr list --repo owner/name --author @me --limit 3
-gh pr view <number> --repo owner/name --json body -q .body | rg -i 'tested locally|not run locally|AI Disclosure'
+gh pr view <number> --repo owner/name --json body -q .body | grep -Ei 'tested locally|not run locally|AI Disclosure'
 ```
 
 Or inspect in the browser under **AI Disclosure**.
