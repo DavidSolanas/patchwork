@@ -54,7 +54,7 @@ Patchwork inverts the trade-off. The expensive, slow steps — fetching issues, 
 3. **Dedupe.** Patchwork checks for existing open PRs that reference the issue. If one exists, the issue is skipped.
 4. **Bind.** If you don't own the upstream repo, patchwork ensures a fork exists in your account and binds the Cursor agent to the fork. Cursor's cloud agent is permanently linked to its target repo, so this happens fresh per issue.
 5. **Run.** A Cursor cloud agent attempts the fix on a new branch. Token usage is streamed live via `onStep`/`onDelta` events.
-6. **Review.** Patchwork fetches the unified diff, renders it in your terminal with file/line counts and a cost summary, and prompts: approve / reject / skip / open in browser. **PRs are only created on approve.**
+6. **Review.** Patchwork fetches the unified diff, renders it in your terminal with file/line counts and a cost summary, and prompts: approve / reject / skip for later / open in browser / **test locally**. **`[T]est locally`** prints `git fetch` + `git checkout` commands so you can run the agent branch on your machine; it does not auto-approve. **PRs are only created on approve.**
 7. **Submit.** Octokit opens the PR from your fork (or directly, if you own upstream) with the standardised disclosure block. The branch already lives in the right place — there is no separate push step.
 
 ---
@@ -284,6 +284,174 @@ Common flags:
 - `-c, --config <path>` — path to `targets.yaml` (default `config/targets.yaml`)
 - `--dry-run` — score only, never call Cursor or create PRs
 - `--repo <owner/name>` — limit the run to one target
+
+During review, the prompt is:
+
+```text
+[A]pprove / [R]eject / [S]kip for later / [O]pen in browser / [T]est locally >
+```
+
+Press **`T`** to print checkout commands for the agent branch (from `boundRepo` + branch name), press **Enter** when done testing, then choose **A** / **R** / **S** / **O** as usual. The PR disclosure records whether you used **`[T]`** before approving.
+
+---
+
+## Testing the review flow
+
+Use this checklist when validating **`[T]est locally`** and the PR disclosure wording. Run everything in a **real terminal** (iTerm, Terminal.app, Windows Terminal with a TTY) — not CI, not a piped shell, not a non-interactive IDE task.
+
+### 1. Install the branch under test
+
+```bash
+git fetch origin cursor/test-locally-review-option-8163
+git checkout cursor/test-locally-review-option-8163
+npm ci
+npm run build
+npm link   # optional: `patchwork` on PATH from this checkout
+```
+
+### 2. Automated regression (no GitHub / Cursor spend)
+
+```bash
+npm test
+npm run typecheck
+npm run lint
+```
+
+Targeted tests for this feature:
+
+```bash
+npm test -- src/review/__tests__/humanGate.test.ts
+npm test -- src/github/__tests__/prTemplate.test.ts
+npm test -- src/github/__tests__/createPR.test.ts
+npm test -- src/cli/__tests__/runCommand.test.ts -t testedLocally
+```
+
+### 3. Environment and config
+
+```bash
+cp .env.example .env
+# Fill GITHUB_TOKEN, ANTHROPIC_API_KEY, and CURSOR_API_KEY (CURSOR only needed for full runs)
+set -a && source .env && set +a
+
+cp examples/minimal.yaml config/targets.yaml
+```
+
+Edit `config/targets.yaml` for a **low-cost smoke run** (one issue, one repo you may open a draft PR against):
+
+```yaml
+targets:
+  - repo: owner/name        # your fork or a small public repo
+    labels: []
+    max_issues: 1
+    model: composer-2
+
+settings:
+  min_score: 7
+  cost_limit_usd: 2.00
+  dry_run: false
+```
+
+Cheap preflight (no agents):
+
+```bash
+patchwork cost -c config/targets.yaml
+patchwork triage -c config/targets.yaml
+```
+
+### 4. Non-interactive guard (must fail)
+
+```bash
+echo | patchwork run -c config/targets.yaml
+```
+
+**Expect:** an error that a TTY is required — not a hang.
+
+```bash
+patchwork run -c config/targets.yaml --dry-run
+```
+
+**Expect:** triage/scoring only; no review prompt and no PRs.
+
+### 5. Interactive test cases
+
+Start a full run (dispatches Cursor; costs quota):
+
+```bash
+patchwork run -c config/targets.yaml --repo owner/name
+```
+
+When the diff review screen appears, walk through these cases:
+
+| # | Steps | Expected result |
+|---|--------|-----------------|
+| **TC-1** | Read the prompt line | Ends with `/ [T]est locally >` |
+| **TC-2** | Press `z` (invalid) | Yellow “Invalid choice… **O, or T**”; prompt returns |
+| **TC-3** | Press `T` | Prints `git fetch https://github.com/<owner>/<repo> <branch>`, `git checkout FETCH_HEAD`, and `git checkout -` hint |
+| **TC-4** | After **TC-3**, press **Enter** only | Same A/R/S/O/T prompt again; **no PR created** |
+| **TC-5** | `T` → Enter → `A` | PR created; body includes *“reviewed, **tested locally**, and approved…”* |
+| **TC-6** | On a **fresh** review, press `A` without `T` | PR created; body includes *“reviewed and approved… **(changes were not run locally)**”* |
+| **TC-7** | Press `O` then `A` | Browser opens branch URL; approve still works |
+| **TC-8** | Press `S` | Issue deferred; queue entry under `.patchwork/deferred.json` |
+
+**TC-5** and **TC-6** need two separate successful agent runs (or one run + `patchwork review` for the second path).
+
+Deferred queue replay:
+
+```bash
+patchwork review
+```
+
+**Expect:** same prompt with **`[T]`**; **TC-3**–**TC-6** behave the same; approve/reject removes the entry, skip keeps it.
+
+### 6. Run the printed checkout commands (optional)
+
+In a **separate** directory (not necessarily your patchwork clone):
+
+```bash
+mkdir -p /tmp/patchwork-local-test && cd /tmp/patchwork-local-test
+git init
+# Paste the two lines printed by [T] from TC-3, e.g.:
+git fetch https://github.com/<owner>/<repo> <branch>
+git checkout FETCH_HEAD
+# Run your usual test command, e.g. npm test
+git checkout -    # return to previous branch if you had one
+```
+
+This confirms the fetch URL and branch name from the agent run are valid; patchwork does not verify tests actually ran.
+
+### 7. Verify PR disclosure on GitHub
+
+```bash
+gh pr list --repo owner/name --author @me --limit 3
+gh pr view <number> --repo owner/name --json body -q .body | rg -i 'tested locally|not run locally|AI Disclosure'
+```
+
+Or inspect in the browser under **AI Disclosure**.
+
+### 8. Disclosure variants without opening a PR
+
+After `npm run build`:
+
+```bash
+node --input-type=module -e "
+import { renderPRBody } from './dist/github/prTemplate.js';
+const issue = { repo: { owner: 'o', name: 'r' }, number: 1, title: 't', body: '', labels: [], commentsCount: 0, assignees: [], htmlUrl: '', createdAt: '' };
+const base = { issue, model: 'composer-2', agentSummary: 'summary', testingNotes: '' };
+console.log(renderPRBody({ ...base, testedLocally: false }).includes('not run locally'));
+console.log(renderPRBody({ ...base, testedLocally: true }).includes('tested locally'));
+"
+```
+
+**Expect:** `true` on both lines.
+
+### Merge checklist
+
+- [ ] Section 2: all automated tests pass on your checkout
+- [ ] Section 4: non-TTY `run` fails; `--dry-run` skips review
+- [ ] Section 5: **TC-1**–**TC-4** (prompt, invalid key, `T` output, re-prompt)
+- [ ] Section 5: **TC-5** and **TC-6** (disclosure wording on real PRs)
+- [ ] Section 5: **TC-8** + `patchwork review` replays `[T]`
+- [ ] GitHub Actions green on the PR
 
 ---
 
