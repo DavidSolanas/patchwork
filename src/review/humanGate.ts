@@ -53,10 +53,13 @@ export class TerminalReviewSurface implements ReviewSurface {
     if (payload.largeDiffWarning) this.printLargeDiffBanner();
     this.io.stdout.write(renderDiff(payload.result.outcome.diff) + '\n');
     this.printCostLine(payload);
+    this.printReviewIntro();
+
+    let testedLocally = false;
 
     while (true) {
       this.io.stdout.write(
-        '\n[A]pprove / [R]eject / [S]kip for later / [O]pen in browser > ',
+        '\n[A]pprove / [R]eject / [S]kip for later / [O]pen in browser / [T]est locally / [?] help > ',
       );
       const key = await this.readKey();
       const lower = key.toLowerCase();
@@ -67,7 +70,22 @@ export class TerminalReviewSurface implements ReviewSurface {
       }
       if (lower === 'a') {
         this.io.stdout.write('approve\n');
-        return { action: 'approve' };
+        return { action: 'approve', testedLocally };
+      }
+      if (lower === 't') {
+        this.io.stdout.write('test locally\n');
+        this.printTestLocallyGuide(payload);
+        await this.readLine('\nPress Enter when done testing (returns to review, does not approve)... ');
+        testedLocally = true;
+        this.io.stdout.write(
+          chalk.dim('Noted for PR disclosure: tested locally. Press [A] when ready to approve.\n'),
+        );
+        continue;
+      }
+      if (lower === '?') {
+        this.io.stdout.write('help\n');
+        this.printReviewHelp(testedLocally);
+        continue;
       }
       if (lower === 'r') {
         this.io.stdout.write('reject\n');
@@ -92,8 +110,74 @@ export class TerminalReviewSurface implements ReviewSurface {
         }
         continue;
       }
-      this.io.stdout.write(chalk.yellow('Invalid choice. Press A, R, S, or O.\n'));
+      this.io.stdout.write(chalk.yellow('Invalid choice. Press A, R, S, O, T, or ?.\n'));
     }
+  }
+
+  private printReviewIntro(): void {
+    this.io.stdout.write(
+      chalk.dim(
+        '\nReview the diff above. [T] prints checkout commands to test on your machine; ' +
+          '[?] lists all actions. PRs are only created on [A]pprove.\n',
+      ),
+    );
+  }
+
+  private printReviewHelp(testedLocally: boolean): void {
+    this.io.stdout.write('\n' + chalk.bold('Review actions\n'));
+    this.io.stdout.write('  [A]pprove     Create the PR from your GitHub account\n');
+    this.io.stdout.write('  [R]eject      Discard this fix\n');
+    this.io.stdout.write('  [S]kip        Defer — replay later with `patchwork review`\n');
+    this.io.stdout.write('  [O]pen        Open the agent branch in your browser\n');
+    this.io.stdout.write(
+      '  [T]est        Print git commands, run tests locally, then return here\n',
+    );
+    this.io.stdout.write('  [?]           Show this help again\n');
+    this.io.stdout.write('\n' + chalk.dim('PR disclosure on approve:\n'));
+    if (testedLocally) {
+      this.io.stdout.write(
+        chalk.dim('  You used [T] — the PR will state changes were tested locally.\n'),
+      );
+    } else {
+      this.io.stdout.write(
+        chalk.dim(
+          '  Without [T] — the PR will state changes were not run locally on your machine.\n',
+        ),
+      );
+    }
+    this.io.stdout.write(
+      chalk.dim(
+        '  Patchwork cannot verify tests actually ran; [T] only records that you saw the checkout steps.\n',
+      ),
+    );
+  }
+
+  private printTestLocallyGuide(payload: ReviewPayload): void {
+    const { boundRepo, outcome, testingNotes } = payload.result;
+    const repoUrl = `https://github.com/${boundRepo.owner}/${boundRepo.name}`;
+    this.io.stdout.write('\n');
+    this.io.stdout.write(chalk.bold('1. Check out the agent branch\n'));
+    this.io.stdout.write(
+      chalk.dim('   Run in an empty directory or a throwaway clone — not required to be this repo.\n'),
+    );
+    this.io.stdout.write(`   git fetch ${repoUrl} ${outcome.branch}\n`);
+    this.io.stdout.write('   git checkout FETCH_HEAD\n');
+    this.io.stdout.write(chalk.dim('   To return afterward: git checkout -\n'));
+    this.io.stdout.write('\n' + chalk.bold('2. Run your tests\n'));
+    const notes = testingNotes.trim();
+    if (notes !== '') {
+      this.io.stdout.write(chalk.dim(`   Agent notes: ${notes}\n`));
+    }
+    this.io.stdout.write(
+      chalk.dim('   Use your usual commands (e.g. npm test, pytest, cargo test, make test).\n'),
+    );
+    this.io.stdout.write('\n' + chalk.bold('3. Return here\n'));
+    this.io.stdout.write(
+      chalk.dim(
+        '   Press Enter below — you stay on this review screen (no PR yet).\n' +
+          '   Press [A] when satisfied; the PR disclosure reflects whether you used [T].\n',
+      ),
+    );
   }
 
   private printHeader(payload: ReviewPayload): void {

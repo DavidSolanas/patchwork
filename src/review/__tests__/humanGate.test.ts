@@ -107,7 +107,7 @@ describe('TerminalReviewSurface — present()', () => {
     const p = h.surface.present(makePayload());
     await tick();
     h.stdin.write('a');
-    expect(await p).toEqual({ action: 'approve' });
+    expect(await p).toEqual({ action: 'approve', testedLocally: false });
   });
 
   it('case-insensitive key handling', async () => {
@@ -115,7 +115,7 @@ describe('TerminalReviewSurface — present()', () => {
     const p = h.surface.present(makePayload());
     await tick();
     h.stdin.write('A');
-    expect(await p).toEqual({ action: 'approve' });
+    expect(await p).toEqual({ action: 'approve', testedLocally: false });
   });
 
   it('returns skip on S', async () => {
@@ -153,7 +153,7 @@ describe('TerminalReviewSurface — present()', () => {
     h.stdin.write('o');
     await tick();
     h.stdin.write('a');
-    expect(await p).toEqual({ action: 'approve' });
+    expect(await p).toEqual({ action: 'approve', testedLocally: false });
     expect(h.openExternal).toHaveBeenCalledTimes(1);
     expect(h.openExternal).toHaveBeenCalledWith(
       'https://github.com/me/r/tree/patchwork/issue-7-thing-broken',
@@ -167,8 +167,61 @@ describe('TerminalReviewSurface — present()', () => {
     h.stdin.write('z');
     await tick();
     h.stdin.write('a');
-    expect(await p).toEqual({ action: 'approve' });
+    expect(await p).toEqual({ action: 'approve', testedLocally: false });
     expect(h.output()).toMatch(/Invalid choice/);
+  });
+
+  it('prints review help on ? and re-prompts', async () => {
+    const h = makeHarness();
+    const p = h.surface.present(makePayload());
+    await tick();
+    h.stdin.write('?');
+    await tick();
+    h.stdin.write('a');
+    const out = h.output();
+    expect(out).toMatch(/Review actions/);
+    expect(out).toMatch(/patchwork review/);
+    expect(out).toMatch(/not run locally/);
+    expect(await p).toEqual({ action: 'approve', testedLocally: false });
+  });
+
+  it('shows intro hint before the first prompt', async () => {
+    const h = makeHarness();
+    const p = h.surface.present(makePayload());
+    await tick();
+    h.stdin.write('a');
+    await p;
+    expect(h.output()).toMatch(/\[T\] prints checkout commands/);
+    expect(h.output()).toMatch(/\[?\] lists all actions/);
+  });
+
+  it('prints checkout commands on T then sets testedLocally on approve', async () => {
+    const h = makeHarness();
+    const p = h.surface.present(makePayload());
+    await tick();
+    h.stdin.write('t');
+    await tick();
+    h.stdin.write('\n');
+    await tick();
+    h.stdin.write('a');
+    const decision = await p;
+    expect(decision).toEqual({ action: 'approve', testedLocally: true });
+    const out = h.output();
+    expect(out).toContain('git fetch https://github.com/me/r patchwork/issue-7-thing-broken');
+    expect(out).toContain('git checkout FETCH_HEAD');
+    expect(out).toContain('git checkout -');
+    expect(out).toMatch(/Run your tests/);
+    expect(out).toContain('ran npm test');
+    expect(out).toMatch(/tested locally/);
+    expect(out).toMatch(/does not approve/);
+  });
+
+  it('approve without T leaves testedLocally false', async () => {
+    const h = makeHarness();
+    const p = h.surface.present(makePayload());
+    await tick();
+    h.stdin.write('a');
+    expect(await p).toEqual({ action: 'approve', testedLocally: false });
   });
 
   it('renders the large-diff banner when payload.largeDiffWarning is true', async () => {
