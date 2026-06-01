@@ -107,6 +107,7 @@ function spyCursor(): CursorClient & { startRunCalls: number } {
   const startRun = vi.fn();
   return {
     startRun,
+    attachRun: vi.fn(),
     getRun: vi.fn(),
     resumeEvents: vi.fn(),
     cancelRun: vi.fn(),

@@ -102,6 +102,7 @@ function unreachableCursor(): CursorClient {
   };
   return {
     startRun: fail,
+    attachRun: fail,
     getRun: fail,
     resumeEvents: fail,
     cancelRun: fail,
@@ -180,7 +181,14 @@ export async function executeRun(
       if (opts.dryRun) continue;
 
       reporter.issueAttempting(issue);
-      const result = await runAgent(issue, target, { cursor, octokit, dedupCache });
+      const result = await runAgent(issue, target, {
+        cursor,
+        octokit,
+        dedupCache,
+        onResume: ({ issue: resumedIssue, runId }) => {
+          reporter.issueResuming(resumedIssue, runId);
+        },
+      });
       reporter.agentResult(result);
       // The runAgent pre-agent dedup re-check (invariant #7, second checkpoint) returns
       // skip with an empty cursorRunId without ever dispatching. Don't double-count it
