@@ -14,6 +14,7 @@ import { parseResult } from './parseResult.js';
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_POLL_TIMEOUT_MS = 30 * 60_000;
 const BRANCH_SLUG_MAX = 40;
+const STALE_IN_FLIGHT_MS = 24 * 60 * 60 * 1000;
 
 export interface RunAgentTarget {
   model: string;
@@ -26,27 +27,11 @@ export interface RunAgentDeps {
   pollIntervalMs?: number;
   pollTimeoutMs?: number;
   statePath?: string;
-  /** Shared per-run dedup cache. Threads through invariant #7's three checkpoints. */
   dedupCache?: DedupCache;
-  /** Hook to override `setTimeout` in tests. */
   sleep?: (ms: number) => Promise<void>;
+  onResume?: (info: { issue: IssueRef; runId: string }) => void;
 }
 
-/**
- * Dispatch a Cursor cloud agent against a single issue and produce an
- * `AgentRunResult` describing the outcome.
- *
- * Contracts (PLAN.md §615–651):
- *   - Pre-agent dedup re-check (invariant #7, second of three checkpoints).
- *   - Bind to the correct repo (upstream if user owns it, otherwise a fork
- *     materialised by `ensureFork`). Cloud agents are permanently bound.
- *   - Persist `{runId, lastCursor, issueKey}` to `.patchwork/state.json`
- *     immediately after `startRun` so a restarted CLI can recover.
- *   - Two cooperative loops: an event consumer (source of truth for tokens)
- *     and a status poller (source of truth for terminal status).
- *   - Failure mode is SKIP / no_diff / error — never silently retry
- *     (invariant #5).
- */
 export async function runAgent(
   issue: IssueRef,
   target: RunAgentTarget,
@@ -60,29 +45,20 @@ export async function runAgent(
 
   const tokens: TokenUsage = { input: 0, output: 0, cacheRead: 0 };
 
-  // 1. Pre-agent dedup re-check (invariant #7).
   const existing = await findExistingPR(deps.octokit, issue, deps.dedupCache);
   if (existing.exists) {
+    await clearState(statePath, issue);
     return finish(issue, target.model, {
       kind: 'skip',
       reason: `PR already exists: ${existing.url ?? 'unknown'}`,
     }, tokens, startedAt, '', issue.repo, '');
   }
 
-  // 2. Bind to repo (upstream or fork).
   const fork = await ensureFork(deps.octokit, issue.repo);
   const boundRepo = { owner: fork.owner, name: fork.name };
   const repoUrl = `https://github.com/${boundRepo.owner}/${boundRepo.name}`;
-
-  // 3. Default branch (required by the Cursor SDK as startingRef).
-  const repoMeta = await deps.octokit.repos.get({ owner: boundRepo.owner, repo: boundRepo.name });
-  const defaultBranch = repoMeta.data.default_branch;
-
-  // 4. Branch name (fallback label if the SDK doesn't return a branch in git info).
   const branch = `patchwork/issue-${issue.number}-${slugify(issue.title)}`;
 
-  // 5. Test detection (best-effort against upstream — that's where the
-  // canonical tooling lives).
   const testHints = await detectTestCommands({
     octokit: deps.octokit,
     owner: issue.repo.owner,
@@ -93,58 +69,97 @@ export async function runAgent(
       ? `Test runner detected but environment availability unverified: ${testHints.join(', ')}`
       : 'No test commands detected.';
 
-  // 6. Prompt.
-  const skillContent = await loadSkillContent();
-  const prompt = buildPrompt(issue, { repoUrl, testHints, skillContent });
+  const issueKey = dedupKey(issue);
+  const persisted = await readState(statePath);
+  let checkpointed = persisted.inFlight[issueKey];
 
-  // 7. Dispatch.
-  const start = await deps.cursor.startRun({
-    repoUrl,
-    startingRef: defaultBranch,
-    prompt,
-    model: target.model,
-    autoCreatePR: false,
-  });
-  const runId = start.runId;
+  if (checkpointed) {
+    if (!boundReposMatch(checkpointed.boundRepo, boundRepo)) {
+      console.warn(
+        `Stale in-flight state for ${issueKey}: bound repo changed ` +
+          `(${checkpointed.boundRepo.owner}/${checkpointed.boundRepo.name} → ` +
+          `${boundRepo.owner}/${boundRepo.name}). Starting a fresh agent run.`,
+      );
+      await clearState(statePath, issue);
+      checkpointed = undefined;
+    } else if (isStaleInFlight(checkpointed.startedAt)) {
+      console.warn(
+        `Stale in-flight state for ${issueKey} (started ${checkpointed.startedAt}). ` +
+          'Starting a fresh agent run.',
+      );
+      await clearState(statePath, issue);
+      checkpointed = undefined;
+    } else if (!checkpointed.agentId) {
+      console.warn(
+        `In-flight state for ${issueKey} is missing agentId (legacy checkpoint). ` +
+          'Starting a fresh agent run.',
+      );
+      await clearState(statePath, issue);
+      checkpointed = undefined;
+    }
+  }
 
-  // 8. Checkpoint immediately after startRun. State writes are serialised
-  // through `stateWrites` because both the event consumer and the post-terminal
-  // clearState run concurrently and would otherwise race on the .tmp + rename
-  // dance.
+  let runId: string;
+  let agentId: string;
+  let eventStream: AsyncIterable<CursorEvent>;
   let lastCursor: string | null = null;
+
+  if (checkpointed) {
+    runId = checkpointed.runId;
+    agentId = checkpointed.agentId;
+    lastCursor = checkpointed.lastCursor;
+    deps.onResume?.({ issue, runId });
+    await deps.cursor.attachRun(runId, agentId);
+    eventStream = deps.cursor.resumeEvents(runId, lastCursor ?? undefined);
+  } else {
+    const repoMeta = await deps.octokit.repos.get({ owner: boundRepo.owner, repo: boundRepo.name });
+    const defaultBranch = repoMeta.data.default_branch;
+    const skillContent = await loadSkillContent();
+    const prompt = buildPrompt(issue, { repoUrl, testHints, skillContent });
+
+    const start = await deps.cursor.startRun({
+      repoUrl,
+      startingRef: defaultBranch,
+      prompt,
+      model: target.model,
+      autoCreatePR: false,
+    });
+    runId = start.runId;
+    agentId = start.agentId;
+    eventStream = start.events;
+  }
+
   let stateWrites: Promise<void> = Promise.resolve();
   const enqueueWrite = (op: () => Promise<void>): Promise<void> => {
     stateWrites = stateWrites.then(op, op);
     return stateWrites;
   };
-  await enqueueWrite(() =>
-    checkpointState(statePath, issue, runId, lastCursor, target.model, boundRepo),
-  );
+  if (!checkpointed) {
+    await enqueueWrite(() =>
+      checkpointState(statePath, issue, runId, agentId, lastCursor, target.model, boundRepo),
+    );
+  }
 
-  // 9. Two cooperative loops.
-  let eventStream: AsyncIterable<CursorEvent> = start.events;
   let stop = false;
+  let activeStream: AsyncIterable<CursorEvent> = eventStream;
 
   const eventTask = (async () => {
     while (!stop) {
       try {
-        for await (const ev of eventStream) {
+        for await (const ev of activeStream) {
           tokens.input += ev.tokens.input;
           tokens.output += ev.tokens.output;
           tokens.cacheRead += ev.tokens.cacheRead;
           lastCursor = ev.cursor;
           await enqueueWrite(() =>
-            checkpointState(statePath, issue, runId, lastCursor, target.model, boundRepo),
+            checkpointState(statePath, issue, runId, agentId, lastCursor, target.model, boundRepo),
           );
           if (stop) return;
         }
-        return; // natural end
+        return;
       } catch {
-        // Network drop — Cursor cloud agents are durable. Resume from the last
-        // cursor we observed. Don't retry past `stop` — that means the poller
-        // already saw a terminal status.
         if (stop) return;
-        eventStream = deps.cursor.resumeEvents(runId, lastCursor ?? undefined);
+        activeStream = deps.cursor.resumeEvents(runId, lastCursor ?? undefined);
       }
     }
   })();
@@ -164,13 +179,8 @@ export async function runAgent(
   if (!terminal) timedOut = true;
   stop = true;
 
-  // Drain the event task fully so any in-flight checkpoint completes before
-  // we clearState. Cursor's `run.stream()` iterator ends naturally once the
-  // run reaches a terminal status, so this resolves promptly in production;
-  // mock iterators in tests resolve immediately.
   await eventTask.catch(() => {});
 
-  // 9–11. Terminal handling.
   if (timedOut) {
     await safeCancel(deps.cursor, runId);
     await enqueueWrite(() => clearState(statePath, issue));
@@ -186,7 +196,6 @@ export async function runAgent(
     );
   }
 
-  // terminal is non-null past this point
   const snap = terminal!;
 
   if (snap.status === 'failed') {
@@ -231,9 +240,6 @@ export async function runAgent(
     );
   }
   const successBranch = snap.branch ?? branch;
-  // The Cursor SDK does not expose the run's HEAD SHA — fetch it post-hoc from
-  // the bound repo. Best-effort: a failure here (network, fresh push not yet
-  // visible, branch missing) returns '' rather than aborting the success path.
   const commitSha = await fetchHeadSha(deps.octokit, boundRepo, successBranch);
   return finish(
     issue,
@@ -302,17 +308,30 @@ function slugify(title: string): string {
     .slice(0, BRANCH_SLUG_MAX);
 }
 
+function boundReposMatch(
+  a: { owner: string; name: string },
+  b: { owner: string; name: string },
+): boolean {
+  return a.owner === b.owner && a.name === b.name;
+}
+
+function isStaleInFlight(startedAt: string): boolean {
+  const started = Date.parse(startedAt);
+  if (Number.isNaN(started)) return true;
+  return Date.now() - started > STALE_IN_FLIGHT_MS;
+}
+
 async function safeCancel(cursor: CursorClient, runId: string): Promise<void> {
   try {
     await cursor.cancelRun(runId);
   } catch {
-    // Best-effort — the orchestrator's progress should not depend on cancel
-    // succeeding. The run is durable; orphan runs are billed regardless.
+    // Best-effort.
   }
 }
 
 interface StateRecord {
   runId: string;
+  agentId: string;
   lastCursor: string | null;
   startedAt: string;
   model: string;
@@ -327,14 +346,23 @@ async function checkpointState(
   statePath: string,
   issue: IssueRef,
   runId: string,
+  agentId: string,
   lastCursor: string | null,
   model: string,
   boundRepo: { owner: string; name: string },
 ): Promise<void> {
   const key = dedupKey(issue);
   const existing = await readState(statePath);
-  const startedAt = existing.inFlight[key]?.startedAt ?? new Date().toISOString();
-  existing.inFlight[key] = { runId, lastCursor, startedAt, model, boundRepo };
+  const prior = existing.inFlight[key];
+  const startedAt = prior?.startedAt ?? new Date().toISOString();
+  existing.inFlight[key] = {
+    runId,
+    agentId: agentId || prior?.agentId || '',
+    lastCursor,
+    startedAt,
+    model,
+    boundRepo,
+  };
   await writeStateAtomic(statePath, existing);
 }
 

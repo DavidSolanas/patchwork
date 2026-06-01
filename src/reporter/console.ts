@@ -58,6 +58,13 @@ export class ConsoleReporter {
     this.#spinner = this.#spawn(`${issueLabel(issue)} — agent running`);
   }
 
+  issueResuming(issue: IssueRef, runId: string): void {
+    this.#stopActive('info');
+    this.#log(
+      `Resuming in-flight agent for ${issueLabel(issue)} (runId=${runId}) — no new dispatch`,
+    );
+  }
+
   agentResult(r: AgentRunResult): void {
     const tag = `${issueLabel(r.issue)} agent ${r.outcome.kind} (${formatCostUsd(r.costUsd, r.tokens)})`;
     switch (r.outcome.kind) {

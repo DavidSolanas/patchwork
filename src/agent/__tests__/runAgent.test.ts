@@ -37,11 +37,13 @@ interface MockCursorOptions {
 
 function mockCursor(opts: MockCursorOptions): CursorClient & {
   startCalls: StartRunInput[];
+  attachCalls: Array<{ runId: string; agentId: string }>;
   getCalls: number;
   cancelCalls: number;
   resumeCalls: number;
 } {
   const startCalls: StartRunInput[] = [];
+  const attachCalls: Array<{ runId: string; agentId: string }> = [];
   let getCalls = 0;
   let cancelCalls = 0;
   let resumeCalls = 0;
@@ -58,6 +60,7 @@ function mockCursor(opts: MockCursorOptions): CursorClient & {
 
   return {
     startCalls,
+    attachCalls,
     get getCalls() {
       return getCalls;
     },
@@ -71,8 +74,12 @@ function mockCursor(opts: MockCursorOptions): CursorClient & {
       startCalls.push(input);
       return {
         runId: 'run-1',
+        agentId: 'agent-1',
         events: makeEvents(0, opts.throwOnEvent),
       };
+    },
+    attachRun: async (runId, agentId) => {
+      attachCalls.push({ runId, agentId });
     },
     getRun: async () => {
       getCalls += 1;
@@ -472,6 +479,145 @@ describe('runAgent', () => {
     });
 
     expect(result.testingNotes).toBe('No test commands detected.');
+  });
+
+  it('reattaches from checkpointed state without calling startRun', async () => {
+    mockNoExistingPR();
+    mockUserOwnsUpstream();
+    mockNoTestFiles();
+
+    const sp = statePath();
+    const issueKey = 'upstream/repo#42';
+    await fs.mkdir(path.dirname(sp), { recursive: true });
+    await fs.writeFile(
+      sp,
+      JSON.stringify({
+        inFlight: {
+          [issueKey]: {
+            runId: 'run-existing',
+            agentId: 'agent-existing',
+            lastCursor: '1',
+            startedAt: new Date().toISOString(),
+            model: 'composer-2',
+            boundRepo: { owner: 'upstream', name: 'repo' },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const onResume = vi.fn();
+    const cursor = mockCursor({
+      events: [{ type: 'delta', cursor: '2', tokens: { input: 0, output: 0, cacheRead: 0 } }],
+      snapshot: { status: 'completed', output: 'done', diff: 'diff --git a/x b/x\n+ok\n' },
+    });
+    const result = await runAgent(makeIssue(), target, {
+      cursor,
+      octokit: makeTestOctokit(),
+      pollIntervalMs: 1,
+      pollTimeoutMs: 5_000,
+      statePath: sp,
+      sleep: noSleep,
+      onResume,
+    });
+
+    expect(cursor.startCalls).toHaveLength(0);
+    expect(cursor.attachCalls).toEqual([{ runId: 'run-existing', agentId: 'agent-existing' }]);
+    expect(cursor.resumeCalls).toBeGreaterThanOrEqual(1);
+    expect(onResume).toHaveBeenCalledWith({
+      issue: expect.objectContaining({ number: 42 }),
+      runId: 'run-existing',
+    });
+    expect(result.outcome.kind).toBe('success');
+    expect(JSON.parse(await fs.readFile(sp, 'utf8')).inFlight).toEqual({});
+  });
+
+  it('clears stale in-flight state and starts a fresh run', async () => {
+    mockNoExistingPR();
+    mockUserOwnsUpstream();
+    mockDefaultBranch();
+    mockNoTestFiles();
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const sp = statePath();
+    const issueKey = 'upstream/repo#42';
+    await fs.mkdir(path.dirname(sp), { recursive: true });
+    await fs.writeFile(
+      sp,
+      JSON.stringify({
+        inFlight: {
+          [issueKey]: {
+            runId: 'run-old',
+            agentId: 'agent-old',
+            lastCursor: null,
+            startedAt: '2020-01-01T00:00:00.000Z',
+            model: 'composer-2',
+            boundRepo: { owner: 'upstream', name: 'repo' },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const cursor = mockCursor({
+      snapshot: { status: 'completed', output: 'done', diff: 'diff' },
+    });
+    await runAgent(makeIssue(), target, {
+      cursor,
+      octokit: makeTestOctokit(),
+      pollIntervalMs: 1,
+      pollTimeoutMs: 5_000,
+      statePath: sp,
+      sleep: noSleep,
+    });
+
+    expect(cursor.startCalls).toHaveLength(1);
+    expect(cursor.attachCalls).toHaveLength(0);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('clears in-flight state when pre-agent dedup finds an existing PR', async () => {
+    const sp = statePath();
+    const issueKey = 'upstream/repo#42';
+    await fs.mkdir(path.dirname(sp), { recursive: true });
+    await fs.writeFile(
+      sp,
+      JSON.stringify({
+        inFlight: {
+          [issueKey]: {
+            runId: 'run-existing',
+            agentId: 'agent-existing',
+            lastCursor: null,
+            startedAt: new Date().toISOString(),
+            model: 'composer-2',
+            boundRepo: { owner: 'upstream', name: 'repo' },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    nock('https://api.github.com')
+      .get('/search/issues')
+      .query(true)
+      .reply(200, {
+        total_count: 1,
+        items: [{ html_url: 'https://github.com/upstream/repo/pull/9' }],
+      });
+
+    const cursor = mockCursor({ snapshot: { status: 'completed', output: '' } });
+    await runAgent(makeIssue(), target, {
+      cursor,
+      octokit: makeTestOctokit(),
+      pollIntervalMs: 1,
+      pollTimeoutMs: 1_000,
+      statePath: sp,
+      sleep: noSleep,
+    });
+
+    expect(JSON.parse(await fs.readFile(sp, 'utf8')).inFlight).toEqual({});
+    expect(cursor.startCalls).toHaveLength(0);
   });
 
   it('forks the repo when the user does not own upstream', async () => {
