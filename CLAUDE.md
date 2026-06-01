@@ -31,7 +31,7 @@ Stack: TypeScript on Node 22+, Vitest, ESLint v9 flat config. Dependencies are p
 
 ## What patchwork is
 
-A CLI that fetches GitHub issues, triages them with Claude Haiku, dispatches Cursor SDK cloud agents to attempt fixes, renders the resulting diff in the terminal, and only opens a PR after explicit human approval. The user is always the PR author; the AI is the tool. Read `README.md` for the user-facing pitch and `PLAN.md` for the engineering contract.
+A CLI that fetches GitHub issues, triages them with Claude Haiku, dispatches Cursor SDK cloud agents to attempt fixes, renders the resulting diff in the terminal, and only opens a PR after explicit human approval. The user is always the PR author; the AI is the tool. Read `README.md` for the user-facing pitch and `PLAN.md` for the engineering contract. Operator-facing limits (`cost unknown`, `patchwork cost` projection, resume behaviour) are documented in README — keep them in sync when changing cost or checkpoint behaviour.
 
 ## Non-negotiable invariants
 
