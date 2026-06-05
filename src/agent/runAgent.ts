@@ -13,6 +13,8 @@ import { parseResult } from './parseResult.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_POLL_TIMEOUT_MS = 30 * 60_000;
+/** Grace period to drain token events after terminal status; avoids hanging forever. */
+const EVENT_DRAIN_MS = 2_000;
 const BRANCH_SLUG_MAX = 40;
 const STALE_IN_FLIGHT_MS = 24 * 60 * 60 * 1000;
 
@@ -130,7 +132,13 @@ export async function runAgent(
   }
 
   let stateWrites: Promise<void> = Promise.resolve();
+  let acceptCheckpoints = true;
   const enqueueWrite = (op: () => Promise<void>): Promise<void> => {
+    if (!acceptCheckpoints) return stateWrites;
+    stateWrites = stateWrites.then(op, op);
+    return stateWrites;
+  };
+  const enqueueTerminalWrite = (op: () => Promise<void>): Promise<void> => {
     stateWrites = stateWrites.then(op, op);
     return stateWrites;
   };
@@ -178,12 +186,13 @@ export async function runAgent(
   }
   if (!terminal) timedOut = true;
   stop = true;
-
-  await eventTask.catch(() => {});
+  acceptCheckpoints = false;
+  await Promise.race([eventTask.catch(() => {}), sleep(EVENT_DRAIN_MS)]);
+  await stateWrites;
 
   if (timedOut) {
     await safeCancel(deps.cursor, runId);
-    await enqueueWrite(() => clearState(statePath, issue));
+    await enqueueTerminalWrite(() => clearState(statePath, issue));
     return finish(
       issue,
       target.model,
@@ -199,7 +208,7 @@ export async function runAgent(
   const snap = terminal!;
 
   if (snap.status === 'failed') {
-    await enqueueWrite(() => clearState(statePath, issue));
+    await enqueueTerminalWrite(() => clearState(statePath, issue));
     return finish(
       issue,
       target.model,
@@ -213,7 +222,7 @@ export async function runAgent(
   }
 
   const parsed = parseResult({ output: snap.parseOutput ?? snap.output, diff: snap.diff });
-  await enqueueWrite(() => clearState(statePath, issue));
+  await enqueueTerminalWrite(() => clearState(statePath, issue));
 
   if (parsed.kind === 'skip') {
     return finish(
