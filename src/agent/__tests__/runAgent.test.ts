@@ -620,6 +620,54 @@ describe('runAgent', () => {
     expect(cursor.startCalls).toHaveLength(0);
   });
 
+  it('returns success when getRun is terminal but the event stream never ends', async () => {
+    mockNoExistingPR();
+    mockUserOwnsUpstream();
+    mockDefaultBranch();
+    mockNoTestFiles();
+    nock('https://api.github.com')
+      .get('/repos/upstream/repo/branches/patchwork%2Fissue-42-crash-on-empty-input')
+      .reply(200, { commit: { sha: 'abc123' } });
+
+    const hung = (): AsyncGenerator<CursorEvent, void> => ({
+      async next() {
+        await new Promise<void>(() => {});
+        return { value: undefined as never, done: true };
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    });
+    const cursor: CursorClient = {
+      startRun: async () => ({ runId: 'run-1', agentId: 'agent-1', events: hung() }),
+      attachRun: async () => {},
+      getRun: async () => ({
+        status: 'completed',
+        output: 'done',
+        diff: 'diff --git a/x b/x\n+ok\n',
+        branch: 'patchwork/issue-42-crash-on-empty-input',
+      }),
+      resumeEvents: () => hung(),
+      cancelRun: async () => {},
+    };
+
+    const result = await Promise.race([
+      runAgent(makeIssue(), target, {
+        cursor,
+        octokit: makeTestOctokit(),
+        pollIntervalMs: 1,
+        pollTimeoutMs: 100,
+        statePath: statePath(),
+        sleep: noSleep,
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('runAgent hung waiting on event stream')), 3_000),
+      ),
+    ]);
+
+    expect(result.outcome.kind).toBe('success');
+  });
+
   it('forks the repo when the user does not own upstream', async () => {
     mockNoExistingPR();
     nock('https://api.github.com').get('/user').reply(200, { login: 'alice' });
