@@ -149,8 +149,49 @@ export async function runAgent(
   }
 
   let stop = false;
-  let activeStream: AsyncIterable<CursorEvent> = eventStream;
+  let activeIterator: AsyncIterator<CursorEvent> | null = null;
+  const stopListeners = new Set<() => void>();
 
+  const interruptPendingNext = (): void => {
+    for (const listener of stopListeners) listener();
+    stopListeners.clear();
+  };
+
+  const abortEventStream = async (): Promise<void> => {
+    const it = activeIterator;
+    if (it?.return) {
+      try {
+        await it.return();
+      } catch {
+        // Best-effort — cooperative SDK iterators exit promptly.
+      }
+    }
+  };
+
+  const trackEventStream = (stream: AsyncIterable<CursorEvent>): AsyncIterable<CursorEvent> => ({
+    [Symbol.asyncIterator]() {
+      const inner = stream[Symbol.asyncIterator]();
+      activeIterator = inner;
+      return {
+        next: () => {
+          let releaseWait: (() => void) | null = null;
+          const interrupted = new Promise<IteratorResult<CursorEvent>>(resolve => {
+            releaseWait = () => resolve({ done: true, value: undefined });
+            stopListeners.add(releaseWait);
+          });
+          return Promise.race([inner.next(), interrupted]).finally(() => {
+            if (releaseWait) stopListeners.delete(releaseWait);
+          });
+        },
+        return: value =>
+          inner.return?.(value) ?? Promise.resolve({ done: true, value: undefined }),
+      };
+    },
+  });
+
+  let activeStream: AsyncIterable<CursorEvent> = trackEventStream(eventStream);
+
+  let eventTaskDone = false;
   const eventTask = (async () => {
     while (!stop) {
       try {
@@ -167,10 +208,12 @@ export async function runAgent(
         return;
       } catch {
         if (stop) return;
-        activeStream = deps.cursor.resumeEvents(runId, lastCursor ?? undefined);
+        activeStream = trackEventStream(deps.cursor.resumeEvents(runId, lastCursor ?? undefined));
       }
     }
-  })();
+  })().finally(() => {
+    eventTaskDone = true;
+  });
 
   let terminal: RunSnapshot | null = null;
   let timedOut = false;
@@ -186,8 +229,15 @@ export async function runAgent(
   }
   if (!terminal) timedOut = true;
   stop = true;
-  acceptCheckpoints = false;
+  await abortEventStream();
   await Promise.race([eventTask.catch(() => {}), sleep(EVENT_DRAIN_MS)]);
+  if (!eventTaskDone) {
+    interruptPendingNext();
+    await abortEventStream();
+    await Promise.race([eventTask.catch(() => {}), sleep(100)]);
+  }
+  // After the consumer stops, reject late checkpoints so clearState cannot be overwritten.
+  acceptCheckpoints = false;
   await stateWrites;
 
   if (timedOut) {
