@@ -4,7 +4,7 @@ import parseDiff from 'parse-diff';
 import { DEFAULT_CONFIG_PATH, DEFAULT_TRIAGE_MODEL, SUMMARY_FILE } from '../config/defaults.js';
 import { loadConfig, type PatchworkConfig } from '../config/load.js';
 import type { TargetConfig } from '../config/schema.js';
-import { runAgent } from '../agent/runAgent.js';
+import { clearInFlightCheckpoint, hasInFlightCheckpoint, runAgent } from '../agent/runAgent.js';
 import { makeCursorClient, type CursorClient } from '../agent/cursorClient.js';
 import { fetchIssues } from '../github/fetchIssues.js';
 import { createDedupCache, findExistingPR, type DedupCache } from '../github/deduplication.js';
@@ -168,17 +168,25 @@ export async function executeRun(
 
       // Checkpoint 1 of 3 (invariant #7): pre-triage dedup.
       const existing = await findExistingPR(octokit, issue, dedupCache);
-      if (existing.exists) continue;
+      if (existing.exists) {
+        await clearInFlightCheckpoint(issue);
+        continue;
+      }
 
-      reporter.issueStarting(issue, DEFAULT_TRIAGE_MODEL);
-      const { score, tokens } = await scoreIssue(issue, { anthropic });
-      const triageCost = priceFor(DEFAULT_TRIAGE_MODEL, tokens);
-      state.addCost({ model: DEFAULT_TRIAGE_MODEL, tokens, usd: triageCost });
-      state.noteScored();
-      reporter.issueScored(issue, score);
+      const inFlight = await hasInFlightCheckpoint(issue);
+      if (!inFlight) {
+        reporter.issueStarting(issue, DEFAULT_TRIAGE_MODEL);
+        const { score, tokens } = await scoreIssue(issue, { anthropic });
+        const triageCost = priceFor(DEFAULT_TRIAGE_MODEL, tokens);
+        state.addCost({ model: DEFAULT_TRIAGE_MODEL, tokens, usd: triageCost });
+        state.noteScored();
+        reporter.issueScored(issue, score);
 
-      if (score.score < config.settings.min_score) continue;
-      if (opts.dryRun) continue;
+        if (score.score < config.settings.min_score) continue;
+        if (opts.dryRun) continue;
+      } else if (opts.dryRun) {
+        continue;
+      }
 
       reporter.issueAttempting(issue);
       const result = await runAgent(issue, target, {

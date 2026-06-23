@@ -281,6 +281,71 @@ describe('executeRun (orchestrator)', () => {
     });
   });
 
+  it('clears in-flight checkpoint when pre-triage dedup finds an open PR', async () => {
+    const clearSpy = vi.spyOn(runAgentModule, 'clearInFlightCheckpoint').mockResolvedValue();
+    const octo = makeOctokit([makeIssue()], /* existingPR */ true);
+    const anthropic = makeAnthropicReturning({
+      score: 9,
+      breakdown: { clarity: 3, scope: 3, context: 2, viability: 1 },
+      reason: 'never reached',
+      recommendation: 'fix',
+    });
+    const cursor = spyCursor();
+    const surface = neverSurface();
+    const queue = new DeferredQueue('/tmp/patchwork-test-deferred-' + Date.now() + '.json');
+    const reporter = silentReporter();
+
+    await withTmpSummary(async (summaryPath) => {
+      await executeRun(
+        makeConfig(),
+        { octokit: octo, anthropic, cursor, reporter, surface, queue, summaryPath },
+        { dryRun: false },
+      );
+      expect(clearSpy).toHaveBeenCalledWith(expect.objectContaining({ number: 42 }));
+    });
+  });
+
+  it('dispatches runAgent when in-flight checkpoint exists even below min_score', async () => {
+    const issue = makeIssue();
+    vi.spyOn(runAgentModule, 'hasInFlightCheckpoint').mockResolvedValue(true);
+    const runSpy = vi.spyOn(runAgentModule, 'runAgent').mockResolvedValue({
+      issue,
+      outcome: { kind: 'skip', reason: 'already done' },
+      model: 'composer-2',
+      tokens: { input: 0, output: 0, cacheRead: 0 },
+      costUsd: 0,
+      startedAt: '2026-05-01T00:00:00Z',
+      endedAt: '2026-05-01T00:01:00Z',
+      cursorRunId: 'run-resume',
+      boundRepo: { owner: 'octo', name: 'demo' },
+      testingNotes: '',
+    });
+
+    const octo = makeOctokit([issue]);
+    const anthropic = makeAnthropicReturning({
+      score: 3,
+      breakdown: { clarity: 1, scope: 1, context: 0, viability: 1 },
+      reason: 'too vague',
+      recommendation: 'skip',
+    });
+    const cursor = spyCursor();
+    const surface = neverSurface();
+    const queue = new DeferredQueue('/tmp/patchwork-test-deferred-' + Date.now() + '.json');
+    const reporter = silentReporter();
+
+    await withTmpSummary(async (summaryPath) => {
+      const stats = await executeRun(
+        makeConfig({ min_score: 7 }),
+        { octokit: octo, anthropic, cursor, reporter, surface, queue, summaryPath },
+        { dryRun: false },
+      );
+      expect(runSpy).toHaveBeenCalled();
+      expect(stats.issuesScored).toBe(0);
+      expect(stats.issuesAttempted).toBe(1);
+      expect(anthropic.messages.create).not.toHaveBeenCalled();
+    });
+  });
+
   it('writes a SUMMARY.md atomically', async () => {
     const octo = makeOctokit([makeIssue()]);
     const anthropic = makeAnthropicReturning({
