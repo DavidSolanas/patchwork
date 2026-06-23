@@ -384,6 +384,24 @@ async function clearState(statePath: string, issue: IssueRef): Promise<void> {
   }
 }
 
+/** Whether `.patchwork/state.json` has a durable in-flight checkpoint for this issue. */
+export async function hasInFlightCheckpoint(
+  issue: IssueRef,
+  statePath: string = STATE_FILE,
+): Promise<boolean> {
+  const key = dedupKey(issue);
+  const state = await readState(statePath);
+  return key in state.inFlight;
+}
+
+/** Drop a persisted in-flight checkpoint without dispatching or canceling the cloud run. */
+export async function clearInFlightCheckpoint(
+  issue: IssueRef,
+  statePath: string = STATE_FILE,
+): Promise<void> {
+  await clearState(statePath, issue);
+}
+
 async function readState(statePath: string): Promise<StateFile> {
   try {
     const raw = await fs.readFile(statePath, 'utf8');
