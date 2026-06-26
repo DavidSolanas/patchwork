@@ -629,11 +629,13 @@ describe('runAgent', () => {
       .get('/repos/upstream/repo/branches/patchwork%2Fissue-42-crash-on-empty-input')
       .reply(200, { commit: { sha: 'abc123' } });
 
-    const hung = (): AsyncGenerator<CursorEvent, void> => ({
+    const returnFn = vi.fn(async () => ({ value: undefined, done: true as const }));
+    const hung = (): AsyncIterable<CursorEvent> => ({
       async next() {
         await new Promise<void>(() => {});
         return { value: undefined as never, done: true };
       },
+      return: returnFn,
       [Symbol.asyncIterator]() {
         return this;
       },
@@ -666,6 +668,7 @@ describe('runAgent', () => {
     ]);
 
     expect(result.outcome.kind).toBe('success');
+    expect(returnFn).toHaveBeenCalled();
   });
 
   it('forks the repo when the user does not own upstream', async () => {
