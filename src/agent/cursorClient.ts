@@ -105,12 +105,23 @@ export function makeCursorClient(apiKey: string): CursorClient {
     async attachRun(runId, agentId) {
       if (runs.has(runId)) return;
       const run = await Agent.getRun(runId, getRunOptions(agentId));
-      const handle: RunHandle = { agent: null, run, output: run.result ?? '', cursor: 0 };
+      const handle: RunHandle = {
+        agent: null,
+        run,
+        output: run.result ?? '',
+        cursor: 0,
+        attachedAgentId: agentId,
+      };
       runs.set(runId, handle);
     },
 
     async getRun(runId) {
       const handle = await resolveHandle(runId);
+      if (handle.agent === null && handle.attachedAgentId) {
+        handle.run = await Agent.getRun(runId, getRunOptions(handle.attachedAgentId));
+        const latest = handle.run.result;
+        if (latest !== undefined) handle.output = latest;
+      }
       return snapshotOf(handle);
     },
 
@@ -132,6 +143,8 @@ interface RunHandle {
   run: Awaited<ReturnType<SDKAgent['send']>>;
   output: string;
   cursor: number;
+  /** Present after cross-process attach; refreshed on each getRun poll. */
+  attachedAgentId?: string;
 }
 
 async function* streamEvents(handle: RunHandle): AsyncGenerator<CursorEvent, void> {

@@ -150,11 +150,21 @@ export async function runAgent(
 
   let stop = false;
   let activeStream: AsyncIterable<CursorEvent> = eventStream;
+  let activeIterator: AsyncIterator<CursorEvent> | undefined;
 
   const eventTask = (async () => {
     while (!stop) {
       try {
-        for await (const ev of activeStream) {
+        if (!activeIterator) {
+          activeIterator = activeStream[Symbol.asyncIterator]();
+        }
+        while (!stop) {
+          const step = await activeIterator.next();
+          if (step.done) {
+            activeIterator = undefined;
+            return;
+          }
+          const ev = step.value;
           tokens.input += ev.tokens.input;
           tokens.output += ev.tokens.output;
           tokens.cacheRead += ev.tokens.cacheRead;
@@ -162,11 +172,11 @@ export async function runAgent(
           await enqueueWrite(() =>
             checkpointState(statePath, issue, runId, agentId, lastCursor, target.model, boundRepo),
           );
-          if (stop) return;
         }
         return;
       } catch {
         if (stop) return;
+        activeIterator = undefined;
         activeStream = deps.cursor.resumeEvents(runId, lastCursor ?? undefined);
       }
     }
@@ -186,6 +196,15 @@ export async function runAgent(
   }
   if (!terminal) timedOut = true;
   stop = true;
+  const iter = activeIterator;
+  activeIterator = undefined;
+  if (iter?.return) {
+    try {
+      await iter.return(undefined as never);
+    } catch {
+      // Best-effort: a hung SDK stream must not block CLI exit.
+    }
+  }
   acceptCheckpoints = false;
   await Promise.race([eventTask.catch(() => {}), sleep(EVENT_DRAIN_MS)]);
   await stateWrites;
